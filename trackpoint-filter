@@ -3,17 +3,20 @@
 # usable: it grabs the raw device (EVIOCGRAB), applies a dead zone (against drift/jitter),
 # smoothing (analog feel), a fine-range curve (pixel precision for small moves) and
 # disable-while-typing, then re-emits clean events through a virtual uinput device.
-# Middle-button scrolling is reimplemented and tunable. If the service dies the grab is
-# released and the TrackPoint works normally again (fail-safe).
+# Middle-button scrolling is reimplemented and tunable. On top of that it compensates
+# residual drift by learning the idle baseline, and (optionally) recalibrates the hardware
+# by rebinding the controller driver when the stick runs away. If the service dies the grab
+# is released and the TrackPoint works normally again (fail-safe).
 #
 # Works on Wayland and X11 (it operates below the compositor, at the evdev level).
 # Config: /etc/trackpoint-filter.conf (key=value). SIGHUP reloads it.
-import math, selectors, signal, sys, time
+import math, os, re, selectors, signal, sys, time
 import evdev
 from evdev import InputDevice, UInput, ecodes as e
 
 CONF = "/etc/trackpoint-filter.conf"
 UI_NAME = "TrackPoint Filter (virtual)"
+LIVE_PATH = "/run/trackpoint-filter.mag"  # current deflection, published for the GUI live marker
 
 DEFAULTS = {
     "deadzone": 2.0,          # per-frame movement magnitude below this -> dropped (anti drift/jitter)
@@ -27,10 +30,24 @@ DEFAULTS = {
     "natural_scroll": 0,      # 1 = invert scroll direction
     "middle_click_max_ms": 250,   # middle held shorter than this + barely moved = real middle click
     "middle_click_max_move": 4,   # max summed movement during the hold to still count as a click
+    # --- zero-point tracking (software drift compensation) ---
+    "drift_comp": 1,          # 1 = learn the idle drift baseline and subtract it, 0 = off
+    "drift_learn_max": 3.0,   # only frames with |movement| below this count as drift (get learned)
+    "drift_rate": 0.02,       # learning rate (small = slow, stable)
+    "drift_clamp": 6.0,       # max magnitude of the learned baseline offset
+    # --- automatic hardware recalibration (only on hard one-way runaway drift) ---
+    "auto_recal": 0,          # 1 = rebind the controller driver when the stick runs away
+    "recal_window_ms": 1500,  # observation window
+    "recal_net": 400,         # net displacement (units) within the window to count as drift
+    "recal_streak": 2,        # this many windows in a row required (guards against false triggers)
+    "recal_cooldown_s": 30,   # minimum gap between two recalibrations
 }
 
 # Optional: force a specific device by name substring (leave empty = auto-detect pointing stick).
 DEVICE_MATCH = ""
+
+# Kept across run() restarts (recalibration cooldown).
+LAST_RECAL = 0.0
 
 
 def read_config():
@@ -102,6 +119,55 @@ def find_keyboards():
     return kbs
 
 
+def find_recal_target(dev):
+    # Walk the sysfs ancestry of the pointing stick for a bindable device whose rebind
+    # reinitializes the controller (and re-zeros the stick). Prefers the i2c/SMBus controller
+    # (e.g. rmi4_smbus 6-002c), falls back to the serio port.
+    try:
+        base = "/sys/class/input/%s/device" % os.path.basename(dev.path)
+        p = os.path.realpath(base)
+    except Exception:
+        return None
+    i2c = re.compile(r"^\d+-[0-9a-fA-F]{4}$")
+    serio = re.compile(r"^serio\d+$")
+    fallback = None
+    for _ in range(14):
+        name = os.path.basename(p)
+        drv = os.path.join(p, "driver")
+        if os.path.exists(os.path.join(drv, "unbind")) and os.path.exists(os.path.join(drv, "bind")):
+            if i2c.match(name):
+                return (os.path.realpath(drv), name)
+            if serio.match(name) and fallback is None:
+                fallback = (os.path.realpath(drv), name)
+        np = os.path.dirname(p)
+        if np == p:
+            break
+        p = np
+    return fallback
+
+
+def hw_recalibrate(dev):
+    # Unbind + rebind the controller driver for this device -> firmware re-zero.
+    t = find_recal_target(dev)
+    if not t:
+        sys.stderr.write("trackpoint-filter: no recalibratable device found\n"); sys.stderr.flush()
+        return False
+    drvdir, devid = t
+    try:
+        with open(os.path.join(drvdir, "unbind"), "w") as f:
+            f.write(devid)
+        time.sleep(1.0)
+        with open(os.path.join(drvdir, "bind"), "w") as f:
+            f.write(devid)
+        time.sleep(1.2)
+        sys.stderr.write("trackpoint-filter: hardware recalibrated (%s / %s)\n"
+                         % (os.path.basename(drvdir), devid)); sys.stderr.flush()
+        return True
+    except Exception as ex:
+        sys.stderr.write("trackpoint-filter: recalibration failed: %r\n" % ex); sys.stderr.flush()
+        return False
+
+
 UI_CAPS = {
     e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL,
                e.REL_WHEEL_HI_RES, e.REL_HWHEEL_HI_RES],
@@ -110,6 +176,7 @@ UI_CAPS = {
 
 
 def run():
+    global LAST_RECAL
     dev = None
     while dev is None:
         dev = find_device()
@@ -130,17 +197,35 @@ def run():
     dx = dy = 0
     ema_x = ema_y = 0.0
     carry_x = carry_y = 0.0
+    base_x = base_y = 0.0            # learned zero-point offset (drift)
     mid_down = False
     mid_t = 0.0
     mid_moved = 0.0
     scrolling = False
     wheel_acc = hwheel_acc = 0.0
     last_key = 0.0
+    wx = wy = 0.0                    # recalibration window accumulators
+    wstart = time.monotonic()
+    streak = 0
+    last_pub = 0.0
     dirty = False
 
     def w(t, c, v):
         nonlocal dirty
         ui.write(t, c, v); dirty = True
+
+    def publish(mag):
+        # throttled write of the current deflection for the GUI live marker
+        nonlocal last_pub
+        now = time.monotonic()
+        if now - last_pub < 0.03:
+            return
+        last_pub = now
+        try:
+            with open(LIVE_PATH, "w") as f:
+                f.write("%.3f" % mag)
+        except Exception:
+            pass
 
     try:
         while True:
@@ -173,6 +258,28 @@ def run():
                         else:
                             w(e.EV_KEY, ev.code, ev.value)
                     elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+                        now = time.monotonic()
+
+                        # --- automatic hardware recalibration: measure runaway over a window ---
+                        if cfg["auto_recal"] and not mid_down:
+                            wx += dx; wy += dy
+                            if now - wstart >= cfg["recal_window_ms"] / 1000.0:
+                                idle = (now - last_key) >= cfg["recal_window_ms"] / 1000.0
+                                big = max(abs(wx), abs(wy)) >= cfg["recal_net"]
+                                streak = streak + 1 if (idle and big) else 0
+                                if (streak >= cfg["recal_streak"]
+                                        and now - LAST_RECAL >= cfg["recal_cooldown_s"]):
+                                    sys.stderr.write("trackpoint-filter: hard runaway drift "
+                                                     "-> hardware recalibration\n"); sys.stderr.flush()
+                                    LAST_RECAL = now
+                                    try: dev.ungrab()
+                                    except Exception: pass
+                                    try: ui.close()
+                                    except Exception: pass
+                                    hw_recalibrate(dev)
+                                    return  # outer loop restarts run() -> fresh device
+                                wx = wy = 0.0; wstart = now
+
                         if mid_down:
                             mid_moved += abs(dx) + abs(dy)
                             sgn = 1.0 if cfg["natural_scroll"] else -1.0
@@ -187,14 +294,23 @@ def run():
                                 w(e.EV_REL, e.REL_HWHEEL, h); w(e.EV_REL, e.REL_HWHEEL_HI_RES, h * 120)
                                 scrolling = True
                         elif dx or dy:
-                            typing = cfg["dwt_ms"] > 0 and (time.monotonic() - last_key) * 1000.0 < cfg["dwt_ms"]
+                            typing = cfg["dwt_ms"] > 0 and (now - last_key) * 1000.0 < cfg["dwt_ms"]
                             if typing:
                                 ema_x = ema_y = 0.0; carry_x = carry_y = 0.0  # disable-while-typing
                             else:
+                                # zero-point tracking: learn drift from small idle movements
+                                if cfg["drift_comp"] and math.hypot(dx, dy) < cfg["drift_learn_max"]:
+                                    r = cfg["drift_rate"]; cl = cfg["drift_clamp"]
+                                    base_x += r * (dx - base_x)
+                                    base_y += r * (dy - base_y)
+                                    base_x = max(-cl, min(cl, base_x))
+                                    base_y = max(-cl, min(cl, base_y))
+                                cdx = dx - base_x; cdy = dy - base_y
                                 a = cfg["smoothing"]
-                                ema_x = a * dx + (1 - a) * ema_x
-                                ema_y = a * dy + (1 - a) * ema_y
+                                ema_x = a * cdx + (1 - a) * ema_x
+                                ema_y = a * cdy + (1 - a) * ema_y
                                 mag = math.hypot(ema_x, ema_y)
+                                publish(mag)
                                 if mag >= cfg["deadzone"]:
                                     lo, hi, fg = cfg["fine_lo"], cfg["fine_hi"], cfg["fine_gain"]
                                     if mag <= lo: eg = fg
@@ -214,7 +330,8 @@ def run():
     finally:
         try: dev.ungrab()
         except Exception: pass
-        ui.close()
+        try: ui.close()
+        except Exception: pass
 
 
 if __name__ == "__main__":

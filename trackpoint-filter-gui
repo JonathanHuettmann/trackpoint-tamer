@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
-# trackpoint-filter-gui - small settings window for TrackPoint Tamer.
-# Reads /etc/trackpoint-filter.conf, offers sliders, and applies changes via
-# pkexec trackpoint-filter-apply (writes config + reloads the service; no input blip).
-import subprocess, tkinter as tk
+# trackpoint-filter-gui - settings window for TrackPoint Tamer.
+# Reads /etc/trackpoint-filter.conf, explains each slider, shows a LIVE response curve
+# (deflection -> pointer speed) with a marker for where you currently are, and applies
+# changes via pkexec trackpoint-filter-apply (writes config + reloads, no restart blip).
+import subprocess, time, tkinter as tk
 from tkinter import ttk
 
 CONF = "/etc/trackpoint-filter.conf"
 APPLY = "/usr/local/bin/trackpoint-filter-apply"
+LIVE_PATH = "/run/trackpoint-filter.mag"  # current deflection published by the driver
+FINE_LO = 2.0  # fixed start of the fine range (below this, fine_gain always applies)
+C_MARK = "#111"  # live marker
 
-# (key, label, min, max, step)
+# key, title, hint, min, max, step, format (i = integer)
 PARAMS = [
-    ("deadzone",     "Dead zone (anti drift/jitter)",     0.0, 6.0, 0.5),
-    ("smoothing",    "Smoothing (lower = softer)",        0.1, 1.0, 0.05),
-    ("fine_gain",    "Fine range (lower = more precise)", 0.2, 1.0, 0.05),
-    ("fine_hi",      "Fine range end",                    4.0, 20.0, 1.0),
-    ("dwt_ms",       "Lock after keypress (ms)",          0.0, 600.0, 25.0),
-    ("scroll_speed", "Scroll speed",                      0.1, 1.0, 0.05),
+    ("gain",         "Pointer speed",        "Overall cursor speed.",                         0.3,  2.5,  0.05, "f"),
+    ("fine_gain",    "Fine range: precision","Smaller = small moves finer and slower.",       0.10, 1.0,  0.05, "f"),
+    ("fine_hi",      "Fine range: reach",    "Attenuated up to here, full speed above.",      4.0,  25.0, 1.0,  "i"),
+    ("deadzone",     "Dead zone",            "Swallows drift/jitter at rest.",                0.0,  8.0,  0.5,  "f"),
+    ("smoothing",    "Smoothing",            "Smaller = softer/analog, larger = direct.",     0.10, 1.0,  0.05, "f"),
+    ("dwt_ms",       "Disable-while-typing", "ms of quiet after a keypress (anti drift).",    0.0,  600.0,25.0, "i"),
+    ("scroll_speed", "Scroll speed",         "Hold the middle button and push.",              0.10, 1.0,  0.05, "f"),
 ]
-DEFAULTS = {"deadzone": 2.0, "smoothing": 0.6, "fine_gain": 0.5, "fine_hi": 10.0,
-            "dwt_ms": 300.0, "scroll_speed": 0.30}
-INT_KEYS = ("dwt_ms", "fine_hi")
+DEFAULTS = {"gain": 1.0, "fine_gain": 0.5, "fine_hi": 10.0, "deadzone": 2.0,
+            "smoothing": 0.6, "dwt_ms": 300.0, "scroll_speed": 0.30, "fine_lo": FINE_LO}
+
+C_BG = "#f4f4f6"; C_CARD = "#ffffff"; C_GRID = "#d9d9df"; C_AXIS = "#9a9aa2"
+C_REF = "#c0c4cc"; C_CURVE = "#fe3a04"; C_DEAD = "#ffe0d6"; C_FINE = "#eef1ff"
+C_TXT = "#222"; C_SUB = "#666"
 
 
 def load():
@@ -42,62 +50,182 @@ def load():
 class App:
     def __init__(self, root):
         self.root = root
-        self.step = {}
         root.title("TrackPoint Tamer")
+        root.configure(bg=C_BG)
         vals = load()
-        self.vars = {}
-        frm = ttk.Frame(root, padding=14)
-        frm.grid(sticky="nsew")
-        ttk.Label(frm, text="TrackPoint Tamer", font=("", 13, "bold")).grid(
-            column=0, row=0, columnspan=3, pady=(0, 10), sticky="w")
-        for i, (k, label, lo, hi, step) in enumerate(PARAMS, start=1):
-            self.step[k] = step
-            var = tk.DoubleVar(value=vals[k])
-            self.vars[k] = var
-            ttk.Label(frm, text=label).grid(column=0, row=i, sticky="w", padx=(0, 10), pady=3)
-            ttk.Scale(frm, from_=lo, to=hi, variable=var, length=240,
-                      command=lambda e, kk=k: self._show(kk)).grid(column=1, row=i, sticky="ew", pady=3)
-            lbl = ttk.Label(frm, width=6)
-            lbl.grid(column=2, row=i, sticky="e")
-            var._label = lbl
-            self._show(k)
-        self.status = ttk.Label(frm, text="", foreground="#444")
-        self.status.grid(column=0, row=len(PARAMS) + 1, columnspan=3, sticky="w", pady=(10, 4))
-        bar = ttk.Frame(frm)
-        bar.grid(column=0, row=len(PARAMS) + 2, columnspan=3, sticky="e")
+        self.fine_lo = vals.get("fine_lo", FINE_LO)
+        self.vars, self.steps, self.labels = {}, {}, {}
+
+        outer = ttk.Frame(root, padding=14)
+        outer.grid(sticky="nsew")
+        ttk.Label(outer, text="TrackPoint Tamer", font=("", 15, "bold")).grid(
+            column=0, row=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        left = ttk.Frame(outer); left.grid(column=0, row=2, sticky="nw", padx=(0, 16))
+        for i, (k, title, hint, lo, hi, step, fmt) in enumerate(PARAMS):
+            var = tk.DoubleVar(value=vals[k]); self.vars[k] = var; self.steps[k] = (step, fmt)
+            row = ttk.Frame(left); row.grid(column=0, row=i, sticky="ew", pady=(2, 6))
+            head = ttk.Frame(row); head.grid(column=0, row=0, sticky="ew")
+            ttk.Label(head, text=title, font=("", 10, "bold")).grid(column=0, row=0, sticky="w")
+            vlbl = ttk.Label(head, text="", foreground=C_CURVE, font=("", 10, "bold"))
+            vlbl.grid(column=1, row=0, sticky="e", padx=(8, 0)); self.labels[k] = vlbl
+            head.columnconfigure(0, weight=1)
+            ttk.Scale(row, from_=lo, to=hi, variable=var, length=260,
+                      command=lambda e, kk=k: self._changed(kk)).grid(column=0, row=1, sticky="ew")
+            ttk.Label(row, text=hint, foreground=C_SUB, font=("", 8)).grid(
+                column=0, row=2, sticky="w")
+            row.columnconfigure(0, weight=1)
+
+        right = ttk.Frame(outer); right.grid(column=1, row=2, sticky="n")
+        ttk.Label(right, text="Pointer response", font=("", 10, "bold")).grid(
+            column=0, row=0, sticky="w")
+        self.W, self.H = 300, 230
+        self.cv = tk.Canvas(right, width=self.W, height=self.H, bg=C_CARD,
+                            highlightthickness=1, highlightbackground=C_GRID)
+        self.cv.grid(column=0, row=1, pady=(2, 4))
+        self.live_lbl = ttk.Label(right, text="idle", foreground=C_MARK, font=("", 9, "bold"))
+        self.live_lbl.grid(column=0, row=2, sticky="w")
+        ttk.Label(right, text="x: stick deflection   y: pointer speed",
+                  foreground=C_SUB, font=("", 8)).grid(column=0, row=3, sticky="w")
+        leg = ttk.Frame(right); leg.grid(column=0, row=4, sticky="w", pady=(6, 0))
+        self._swatch(leg, C_DEAD, "dead zone"); self._swatch(leg, C_FINE, "fine range")
+        self._swatch(leg, C_CURVE, "curve"); self._swatch(leg, C_MARK, "you now")
+
+        self.status = ttk.Label(outer, text="", foreground=C_SUB)
+        self.status.grid(column=0, row=3, columnspan=2, sticky="w", pady=(12, 4))
+        bar = ttk.Frame(outer); bar.grid(column=0, row=4, columnspan=2, sticky="e")
         ttk.Button(bar, text="Reload", command=self.reload).grid(column=0, row=0, padx=4)
         ttk.Button(bar, text="Apply", command=self.apply).grid(column=1, row=0, padx=4)
-        ttk.Label(frm, text="Test area (move / type here):").grid(
-            column=0, row=len(PARAMS) + 3, columnspan=3, sticky="w", pady=(10, 2))
-        tk.Text(frm, height=4, width=48).grid(column=0, row=len(PARAMS) + 4, columnspan=3, sticky="ew")
-        frm.columnconfigure(1, weight=1)
+        ttk.Label(outer, text="Test area (move / type here):").grid(
+            column=0, row=5, columnspan=2, sticky="w", pady=(10, 2))
+        tk.Text(outer, height=4, width=70).grid(column=0, row=6, columnspan=2, sticky="ew")
+
+        self.live_mag = 0.0
+        self.live_t = 0.0
+        for k in self.vars:
+            self._show(k)
+        self._draw()
+        self._poll_live()
+
+    def _swatch(self, parent, color, text):
+        f = ttk.Frame(parent); f.pack(side="left", padx=(0, 10))
+        c = tk.Canvas(f, width=12, height=12, highlightthickness=0)
+        c.create_rectangle(0, 0, 12, 12, fill=color, outline=color); c.pack(side="left")
+        ttk.Label(f, text=text, foreground=C_SUB, font=("", 8)).pack(side="left", padx=(3, 0))
 
     def _round(self, k, v):
-        return round(round(v / self.step[k]) * self.step[k], 4)
+        step, _ = self.steps[k]
+        return round(round(v / step) * step, 4)
+
+    def _fmt(self, k, v):
+        _, fmt = self.steps[k]
+        return str(int(round(v))) if fmt == "i" else f"{v:g}"
 
     def _show(self, k):
-        v = self._round(k, self.vars[k].get())
-        self.vars[k]._label.config(text=str(int(v)) if k in INT_KEYS else f"{v:g}")
+        self.labels[k].config(text=self._fmt(k, self._round(k, self.vars[k].get())))
+
+    def _changed(self, k):
+        self._show(k); self._draw()
+
+    def _speed(self, m, gain, fg, fhi, dz):
+        # mirrors the filter math: deflection m -> output speed
+        if m < dz:
+            return 0.0
+        lo = self.fine_lo
+        if m <= lo: eg = fg
+        elif m >= fhi: eg = 1.0
+        else: eg = fg + (1.0 - fg) * (m - lo) / (fhi - lo)
+        return m * gain * eg
+
+    def _draw(self):
+        cv = self.cv; cv.delete("all")
+        W, H, pad = self.W, self.H, 24
+        x0, y0, x1, y1 = pad, pad - 6, W - 8, H - pad
+        gain = self.vars["gain"].get(); fg = self.vars["fine_gain"].get()
+        fhi = self.vars["fine_hi"].get(); dz = self.vars["deadzone"].get()
+        mmax = 25.0
+        ymax = max(mmax * gain, 1.0)
+        def px(m): return x0 + (m / mmax) * (x1 - x0)
+        def py(s): return y1 - (s / ymax) * (y1 - y0)
+        cv.create_rectangle(px(0), y0, px(dz), y1, fill=C_DEAD, outline="")
+        cv.create_rectangle(px(dz), y0, px(fhi), y1, fill=C_FINE, outline="")
+        for g in range(0, 26, 5):
+            cv.create_line(px(g), y0, px(g), y1, fill=C_GRID)
+            cv.create_text(px(g), y1 + 10, text=str(g), fill=C_SUB, font=("", 7))
+        cv.create_line(x0, y1, x1, y1, fill=C_AXIS); cv.create_line(x0, y0, x0, y1, fill=C_AXIS)
+        cv.create_line(px(0), py(0), px(mmax), py(mmax * gain), fill=C_REF, width=2)
+        pts = []
+        steps = 120
+        for i in range(steps + 1):
+            m = mmax * i / steps
+            pts += [px(m), py(self._speed(m, gain, fg, fhi, dz))]
+        cv.create_line(*pts, fill=C_CURVE, width=3, smooth=True)
+        cv.create_line(px(fhi), y0, px(fhi), y1, fill="#9aa0c0", dash=(3, 3))
+        self._geo = (x0, y0, x1, y1, mmax, ymax)
+        self._cur = (gain, fg, fhi, dz)
+        self._marker()
+
+    def _marker(self):
+        if not hasattr(self, "_geo"):
+            return
+        cv = self.cv; cv.delete("marker")
+        x0, y0, x1, y1, mmax, ymax = self._geo
+        gain, fg, fhi, dz = self._cur
+        m = self.live_mag
+        s = self._speed(m, gain, fg, fhi, dz)
+        x = x0 + (min(m, mmax) / mmax) * (x1 - x0)
+        y = y1 - (min(s, ymax) / ymax) * (y1 - y0)
+        cv.create_line(x, y1, x, y, fill=C_MARK, dash=(2, 2), tags="marker")
+        r = 5
+        cv.create_oval(x - r, y - r, x + r, y + r, fill=C_MARK, outline="white", width=2, tags="marker")
+
+    def _poll_live(self):
+        try:
+            with open(LIVE_PATH) as f:
+                self.live_mag = float(f.read().strip() or 0)
+                self.live_t = time.monotonic()
+        except Exception:
+            pass
+        if time.monotonic() - self.live_t > 0.15:
+            self.live_mag = 0.0
+        gain, fg, fhi, dz = getattr(self, "_cur", (1.0, 0.5, 10.0, 2.0))
+        m = self.live_mag
+        if m < 0.05:
+            self.live_lbl.config(text="idle")
+        else:
+            s = self._speed(m, gain, fg, fhi, dz)
+            zone = "dead zone" if m < dz else ("fine range" if m < fhi else "full speed")
+            self.live_lbl.config(text=f"deflection {m:.1f}  →  speed {s:.1f}   ({zone})")
+        self._marker()
+        self.root.after(40, self._poll_live)
 
     def reload(self):
         for k, v in load().items():
             if k in self.vars:
-                self.vars[k].set(v); self._show(k)
-        self.status.config(text="Reloaded values from file.", foreground="#444")
+                self.vars[k].set(v)
+        self.fine_lo = load().get("fine_lo", FINE_LO)
+        for k in self.vars: self._show(k)
+        self._draw()
+        self.status.config(text="Values reloaded from file.")
 
     def apply(self):
         args = [f"{k}={self._round(k, self.vars[k].get()):g}" for k in self.vars]
         try:
             r = subprocess.run(["pkexec", APPLY] + args, capture_output=True, text=True)
             if r.returncode == 0:
-                self.status.config(text="Applied and reloaded. ✓", foreground="#157f3b")
+                self.status.config(text="Applied and service reloaded.", foreground="#157f3b")
             else:
-                self.status.config(text=f"Failed: {r.stderr.strip() or r.returncode}", foreground="#b00")
+                self.status.config(text=f"Failed: {r.stderr.strip() or r.returncode}",
+                                   foreground="#b00")
         except FileNotFoundError:
             self.status.config(text="pkexec or helper not found.", foreground="#b00")
 
 
 if __name__ == "__main__":
     root = tk.Tk()
+    try:
+        ttk.Style().theme_use("clam")
+    except tk.TclError:
+        pass
     App(root)
     root.mainloop()

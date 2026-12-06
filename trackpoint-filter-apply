@@ -3,7 +3,7 @@
 # Invoked by the GUI via pkexec (as root):  trackpoint-filter-apply deadzone=2.5 dwt_ms=300 ...
 set -eu
 CONF=/etc/trackpoint-filter.conf
-ALLOWED="deadzone smoothing gain fine_gain fine_lo fine_hi dwt_ms scroll_speed natural_scroll middle_click_max_ms middle_click_max_move"
+ALLOWED="deadzone smoothing gain fine_gain fine_lo fine_hi dwt_ms scroll_speed natural_scroll middle_click_max_ms middle_click_max_move drift_comp drift_learn_max drift_rate drift_clamp auto_recal recal_window_ms recal_net recal_streak recal_cooldown_s"
 for kv in "$@"; do
   k=${kv%%=*}; v=${kv#*=}
   case " $ALLOWED " in *" $k "*) ;; *) continue ;; esac   # allowed keys only

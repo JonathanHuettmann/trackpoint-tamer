@@ -18,7 +18,13 @@ nothing. TrackPoint Tamer fixes this below the compositor, at the evdev level.
   kills the classic "cursor wanders while I type" drift. (It only *reads* the keyboard;
   your typing is untouched.)
 - **Reimplemented middle-button scrolling**, more responsive and tunable than the default.
-- A tiny **GUI** with sliders to tune everything live.
+- **Drift compensation (zero-point tracking)**: learns the residual idle drift and subtracts
+  it, so the cursor stays put without a huge dead zone.
+- **Automatic hardware recalibration** (opt-in): if the stick runs away in one direction while
+  the keyboard is idle, the driver rebinds the controller driver to re-zero the firmware, then
+  re-grabs the fresh device. Fixes the stuck-neutral drift that software alone cannot mask.
+- A tiny **GUI** with sliders, per-slider explanations and a **live response curve** that shows
+  deflection to pointer speed, with a marker for where your stick currently sits on it.
 
 It grabs the raw device (`EVIOCGRAB`), filters the motion and re-emits clean events through
 a virtual `uinput` device. If the service ever stops, the grab is released and the
@@ -61,13 +67,20 @@ or edit `/etc/trackpoint-filter.conf` and run `systemctl reload trackpoint-filte
 | `dwt_ms` | suppress motion this many ms after a keystroke (0 = off) |
 | `scroll_speed` / `natural_scroll` | middle-button scrolling speed and direction |
 | `middle_click_max_ms` / `middle_click_max_move` | a quick middle tap with little movement is a real middle click |
+| `drift_comp` | 1 = learn the idle drift baseline and subtract it (zero-point tracking) |
+| `drift_learn_max` / `drift_rate` / `drift_clamp` | which frames count as drift, how fast it adapts, max offset subtracted |
+| `auto_recal` | 1 = rebind the controller driver on hard runaway drift (re-zero the hardware) |
+| `recal_window_ms` / `recal_net` / `recal_streak` / `recal_cooldown_s` | how runaway drift is detected before a recalibration |
 | `device` | optional device-name substring to force (default: auto-detect) |
 
 ## Tuning tips
 
 - **Still drifts while typing** -> raise `dwt_ms` (e.g. 350-450).
-- **Too jumpy for small targets** -> lower `fine_gain` (e.g. 0.35) or raise `fine_hi`.
+- **Too jumpy for small targets** -> lower `fine_gain` (e.g. 0.25) or raise `fine_hi`.
 - **Feels laggy** -> raise `smoothing` toward 1.0 (less smoothing).
+- **Slow residual drift at rest** -> keep `drift_comp = 1`; raise `drift_learn_max` a little
+  so more of it is learned as baseline.
+- **Stick sometimes runs away hard in one direction** -> set `auto_recal = 1`.
 - Measure your device's raw drift with `sudo systemctl stop trackpoint-filter && sudo analyze-trackpoint 15 && sudo systemctl start trackpoint-filter`.
 
 ## Compatibility
