@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# trackpoint-filter-apply - write key=value pairs into the config and reload the service.
+# Invoked by the GUI via pkexec (as root):  trackpoint-filter-apply deadzone=2.5 dwt_ms=300 ...
+set -eu
+CONF=/etc/trackpoint-filter.conf
+ALLOWED="deadzone smoothing gain fine_gain fine_lo fine_hi dwt_ms scroll_speed natural_scroll middle_click_max_ms middle_click_max_move"
+for kv in "$@"; do
+  k=${kv%%=*}; v=${kv#*=}
+  case " $ALLOWED " in *" $k "*) ;; *) continue ;; esac   # allowed keys only
+  case "$v" in ''|*[!0-9.]*) continue ;; esac             # numbers only
+  if grep -qE "^[[:space:]]*$k[[:space:]]*=" "$CONF" 2>/dev/null; then
+    sed -i -E "s|^[[:space:]]*$k[[:space:]]*=.*|$k = $v|" "$CONF"
+  else
+    echo "$k = $v" >> "$CONF"
+  fi
+done
+systemctl reload trackpoint-filter

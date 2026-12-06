@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+# trackpoint-filter-gui - small settings window for TrackPoint Tamer.
+# Reads /etc/trackpoint-filter.conf, offers sliders, and applies changes via
+# pkexec trackpoint-filter-apply (writes config + reloads the service; no input blip).
+import subprocess, tkinter as tk
+from tkinter import ttk
+
+CONF = "/etc/trackpoint-filter.conf"
+APPLY = "/usr/local/bin/trackpoint-filter-apply"
+
+# (key, label, min, max, step)
+PARAMS = [
+    ("deadzone",     "Dead zone (anti drift/jitter)",     0.0, 6.0, 0.5),
+    ("smoothing",    "Smoothing (lower = softer)",        0.1, 1.0, 0.05),
+    ("fine_gain",    "Fine range (lower = more precise)", 0.2, 1.0, 0.05),
+    ("fine_hi",      "Fine range end",                    4.0, 20.0, 1.0),
+    ("dwt_ms",       "Lock after keypress (ms)",          0.0, 600.0, 25.0),
+    ("scroll_speed", "Scroll speed",                      0.1, 1.0, 0.05),
+]
+DEFAULTS = {"deadzone": 2.0, "smoothing": 0.6, "fine_gain": 0.5, "fine_hi": 10.0,
+            "dwt_ms": 300.0, "scroll_speed": 0.30}
+INT_KEYS = ("dwt_ms", "fine_hi")
+
+
+def load():
+    vals = dict(DEFAULTS)
+    try:
+        with open(CONF) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    if k in vals:
+                        try: vals[k] = float(v.strip())
+                        except ValueError: pass
+    except FileNotFoundError:
+        pass
+    return vals
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.step = {}
+        root.title("TrackPoint Tamer")
+        vals = load()
+        self.vars = {}
+        frm = ttk.Frame(root, padding=14)
+        frm.grid(sticky="nsew")
+        ttk.Label(frm, text="TrackPoint Tamer", font=("", 13, "bold")).grid(
+            column=0, row=0, columnspan=3, pady=(0, 10), sticky="w")
+        for i, (k, label, lo, hi, step) in enumerate(PARAMS, start=1):
+            self.step[k] = step
+            var = tk.DoubleVar(value=vals[k])
+            self.vars[k] = var
+            ttk.Label(frm, text=label).grid(column=0, row=i, sticky="w", padx=(0, 10), pady=3)
+            ttk.Scale(frm, from_=lo, to=hi, variable=var, length=240,
+                      command=lambda e, kk=k: self._show(kk)).grid(column=1, row=i, sticky="ew", pady=3)
+            lbl = ttk.Label(frm, width=6)
+            lbl.grid(column=2, row=i, sticky="e")
+            var._label = lbl
+            self._show(k)
+        self.status = ttk.Label(frm, text="", foreground="#444")
+        self.status.grid(column=0, row=len(PARAMS) + 1, columnspan=3, sticky="w", pady=(10, 4))
+        bar = ttk.Frame(frm)
+        bar.grid(column=0, row=len(PARAMS) + 2, columnspan=3, sticky="e")
+        ttk.Button(bar, text="Reload", command=self.reload).grid(column=0, row=0, padx=4)
+        ttk.Button(bar, text="Apply", command=self.apply).grid(column=1, row=0, padx=4)
+        ttk.Label(frm, text="Test area (move / type here):").grid(
+            column=0, row=len(PARAMS) + 3, columnspan=3, sticky="w", pady=(10, 2))
+        tk.Text(frm, height=4, width=48).grid(column=0, row=len(PARAMS) + 4, columnspan=3, sticky="ew")
+        frm.columnconfigure(1, weight=1)
+
+    def _round(self, k, v):
+        return round(round(v / self.step[k]) * self.step[k], 4)
+
+    def _show(self, k):
+        v = self._round(k, self.vars[k].get())
+        self.vars[k]._label.config(text=str(int(v)) if k in INT_KEYS else f"{v:g}")
+
+    def reload(self):
+        for k, v in load().items():
+            if k in self.vars:
+                self.vars[k].set(v); self._show(k)
+        self.status.config(text="Reloaded values from file.", foreground="#444")
+
+    def apply(self):
+        args = [f"{k}={self._round(k, self.vars[k].get()):g}" for k in self.vars]
+        try:
+            r = subprocess.run(["pkexec", APPLY] + args, capture_output=True, text=True)
+            if r.returncode == 0:
+                self.status.config(text="Applied and reloaded. ✓", foreground="#157f3b")
+            else:
+                self.status.config(text=f"Failed: {r.stderr.strip() or r.returncode}", foreground="#b00")
+        except FileNotFoundError:
+            self.status.config(text="pkexec or helper not found.", foreground="#b00")
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()

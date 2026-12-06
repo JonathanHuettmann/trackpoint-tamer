@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+# trackpoint-filter - a small userspace "driver" that makes a TrackPoint / pointing stick
+# usable: it grabs the raw device (EVIOCGRAB), applies a dead zone (against drift/jitter),
+# smoothing (analog feel), a fine-range curve (pixel precision for small moves) and
+# disable-while-typing, then re-emits clean events through a virtual uinput device.
+# Middle-button scrolling is reimplemented and tunable. If the service dies the grab is
+# released and the TrackPoint works normally again (fail-safe).
+#
+# Works on Wayland and X11 (it operates below the compositor, at the evdev level).
+# Config: /etc/trackpoint-filter.conf (key=value). SIGHUP reloads it.
+import math, selectors, signal, sys, time
+import evdev
+from evdev import InputDevice, UInput, ecodes as e
+
+CONF = "/etc/trackpoint-filter.conf"
+UI_NAME = "TrackPoint Filter (virtual)"
+
+DEFAULTS = {
+    "deadzone": 2.0,          # per-frame movement magnitude below this -> dropped (anti drift/jitter)
+    "smoothing": 0.6,         # EMA alpha 0..1 (1.0 = off; smaller = softer, slightly laggier)
+    "gain": 1.0,              # pointer gain (your compositor's pointer speed still applies on top)
+    "fine_gain": 0.5,         # gain for small movements -> pixel precision (smaller = finer)
+    "fine_lo": 2.0,           # at/below this magnitude, fine_gain applies
+    "fine_hi": 10.0,          # at/above this magnitude, full gain (linear in between)
+    "dwt_ms": 300,            # suppress motion for this many ms after the last keypress (0 = off)
+    "scroll_speed": 0.30,     # wheel notches per device unit while scrolling (middle button held)
+    "natural_scroll": 0,      # 1 = invert scroll direction
+    "middle_click_max_ms": 250,   # middle held shorter than this + barely moved = real middle click
+    "middle_click_max_move": 4,   # max summed movement during the hold to still count as a click
+}
+
+# Optional: force a specific device by name substring (leave empty = auto-detect pointing stick).
+DEVICE_MATCH = ""
+
+
+def read_config():
+    global DEVICE_MATCH
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONF) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" not in line:
+                    continue
+                k, v = (x.strip() for x in line.split("=", 1))
+                if k == "device":
+                    DEVICE_MATCH = v
+                elif k in cfg:
+                    try:
+                        cfg[k] = float(v)
+                    except ValueError:
+                        pass
+    except FileNotFoundError:
+        pass
+    return cfg
+
+
+cfg = read_config()
+
+
+def on_hup(*_):
+    global cfg
+    cfg = read_config()
+    sys.stderr.write("trackpoint-filter: config reloaded\n"); sys.stderr.flush()
+
+
+signal.signal(signal.SIGHUP, on_hup)
+
+
+def is_pointing_stick(d):
+    name = (d.name or "").lower()
+    if DEVICE_MATCH:
+        return DEVICE_MATCH.lower() in name
+    try:
+        if e.INPUT_PROP_POINTING_STICK in d.input_props():
+            return True
+    except Exception:
+        pass
+    caps = d.capabilities()
+    has_rel = e.EV_REL in caps and e.REL_X in caps.get(e.EV_REL, [])
+    return has_rel and ("trackpoint" in name or "pointing stick" in name or "trackstick" in name)
+
+
+def find_device():
+    for p in evdev.list_devices():
+        d = InputDevice(p)
+        if d.name != UI_NAME and is_pointing_stick(d):
+            return d
+    return None
+
+
+def find_keyboards():
+    # Real keyboards (have letter keys), read-only for disable-while-typing. Never grabbed.
+    kbs = []
+    for p in evdev.list_devices():
+        d = InputDevice(p)
+        if d.name == UI_NAME:
+            continue
+        keys = d.capabilities().get(e.EV_KEY, [])
+        if e.KEY_A in keys and e.KEY_Z in keys and e.KEY_SPACE in keys:
+            kbs.append(d)
+    return kbs
+
+
+UI_CAPS = {
+    e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL,
+               e.REL_WHEEL_HI_RES, e.REL_HWHEEL_HI_RES],
+    e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT, e.BTN_MIDDLE],
+}
+
+
+def run():
+    dev = None
+    while dev is None:
+        dev = find_device()
+        if dev is None:
+            time.sleep(2)
+    kbs = find_keyboards()
+    ui = UInput(UI_CAPS, name=UI_NAME, vendor=0x6666, product=0x0001, version=1)
+    try:
+        dev.grab()
+    except OSError:
+        pass
+
+    sel = selectors.DefaultSelector()
+    sel.register(dev.fd, selectors.EVENT_READ, dev)
+    for kb in kbs:
+        sel.register(kb.fd, selectors.EVENT_READ, kb)
+
+    dx = dy = 0
+    ema_x = ema_y = 0.0
+    carry_x = carry_y = 0.0
+    mid_down = False
+    mid_t = 0.0
+    mid_moved = 0.0
+    scrolling = False
+    wheel_acc = hwheel_acc = 0.0
+    last_key = 0.0
+    dirty = False
+
+    def w(t, c, v):
+        nonlocal dirty
+        ui.write(t, c, v); dirty = True
+
+    try:
+        while True:
+            for skey, _ in sel.select():
+                d = skey.data
+                if d is not dev:  # keyboard: only note the timestamp; do NOT consume for the system
+                    try:
+                        for ev in d.read():
+                            if ev.type == e.EV_KEY and ev.value in (1, 2):
+                                last_key = time.monotonic()
+                    except OSError:
+                        pass
+                    continue
+                for ev in dev.read():
+                    if ev.type == e.EV_REL:
+                        if ev.code == e.REL_X: dx += ev.value
+                        elif ev.code == e.REL_Y: dy += ev.value
+                    elif ev.type == e.EV_KEY:
+                        if ev.code == e.BTN_MIDDLE:
+                            if ev.value == 1:
+                                mid_down, mid_t, mid_moved, scrolling = True, time.monotonic(), 0.0, False
+                                wheel_acc = hwheel_acc = 0.0
+                            elif ev.value == 0:
+                                held = (time.monotonic() - mid_t) * 1000.0
+                                if (not scrolling and held <= cfg["middle_click_max_ms"]
+                                        and mid_moved <= cfg["middle_click_max_move"]):
+                                    ui.write(e.EV_KEY, e.BTN_MIDDLE, 1); ui.syn()
+                                    ui.write(e.EV_KEY, e.BTN_MIDDLE, 0); ui.syn()
+                                mid_down = scrolling = False
+                        else:
+                            w(e.EV_KEY, ev.code, ev.value)
+                    elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+                        if mid_down:
+                            mid_moved += abs(dx) + abs(dy)
+                            sgn = 1.0 if cfg["natural_scroll"] else -1.0
+                            wheel_acc += sgn * dy * cfg["scroll_speed"]
+                            hwheel_acc += dx * cfg["scroll_speed"]
+                            n = int(wheel_acc); wheel_acc -= n
+                            h = int(hwheel_acc); hwheel_acc -= h
+                            if n:
+                                w(e.EV_REL, e.REL_WHEEL, n); w(e.EV_REL, e.REL_WHEEL_HI_RES, n * 120)
+                                scrolling = True
+                            if h:
+                                w(e.EV_REL, e.REL_HWHEEL, h); w(e.EV_REL, e.REL_HWHEEL_HI_RES, h * 120)
+                                scrolling = True
+                        elif dx or dy:
+                            typing = cfg["dwt_ms"] > 0 and (time.monotonic() - last_key) * 1000.0 < cfg["dwt_ms"]
+                            if typing:
+                                ema_x = ema_y = 0.0; carry_x = carry_y = 0.0  # disable-while-typing
+                            else:
+                                a = cfg["smoothing"]
+                                ema_x = a * dx + (1 - a) * ema_x
+                                ema_y = a * dy + (1 - a) * ema_y
+                                mag = math.hypot(ema_x, ema_y)
+                                if mag >= cfg["deadzone"]:
+                                    lo, hi, fg = cfg["fine_lo"], cfg["fine_hi"], cfg["fine_gain"]
+                                    if mag <= lo: eg = fg
+                                    elif mag >= hi: eg = 1.0
+                                    else: eg = fg + (1.0 - fg) * (mag - lo) / (hi - lo)
+                                    g = cfg["gain"] * eg
+                                    fx = ema_x * g + carry_x; fy = ema_y * g + carry_y
+                                    ox, oy = int(fx), int(fy)
+                                    carry_x, carry_y = fx - ox, fy - oy
+                                    if ox: w(e.EV_REL, e.REL_X, ox)
+                                    if oy: w(e.EV_REL, e.REL_Y, oy)
+                        if dirty:
+                            ui.syn(); dirty = False
+                        dx = dy = 0
+    except OSError:
+        pass
+    finally:
+        try: dev.ungrab()
+        except Exception: pass
+        ui.close()
+
+
+if __name__ == "__main__":
+    while True:
+        try:
+            run()
+        except Exception as ex:
+            sys.stderr.write(f"trackpoint-filter: {ex!r}, restarting in 2s\n"); sys.stderr.flush()
+            time.sleep(2)

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TrackPoint Tamer
+Comment=Tune the TrackPoint filter (dead zone, smoothing, fine range, typing lock, scroll)
+Exec=trackpoint-filter-gui
+Icon=input-mouse
+Terminal=false
+Categories=Settings;HardwareSettings;Utility;
+Keywords=trackpoint;mouse;pointer;drift;pointing stick;
